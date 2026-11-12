@@ -57,6 +57,60 @@ patch(
     [
         ('var OUTPUT_ROOT = "/tmp/recordings";',
          'var OUTPUT_ROOT = import_node_path9.default.join(DATA_DIR, "recordings");'),
+        # Throttle the page like a hidden tab while the terminal is not
+        # focused. pixel only throttles tabs its own tab strip hides, and the
+        # engine never reports the "visible" event that would tell it about
+        # the host's tabs; the terminal's focus report is the one signal Rune
+        # drives, and it goes out when the tab is unbound from a window, when
+        # another window takes focus, and when Rune's own window loses focus.
+        # The frame rate is the only thing touched: the focused view and the
+        # page's own focus are left as they are, so input resumes where it
+        # left off once focus returns. A recording keeps its pinned rate. The
+        # registry remembers the last report for the pages opened while the
+        # terminal is unfocused, such as those an agent opens in a tab the
+        # user is not looking at.
+        (
+            '      views = /* @__PURE__ */ new Set();\n'
+            '      focused = null;\n',
+            '      views = /* @__PURE__ */ new Set();\n'
+            '      focused = null;\n'
+            '      terminalFocused = true;\n',
+        ),
+        (
+            '      handleTerminalFocus(focused) {\n'
+            '        this.setActive(this.focused, focused);\n'
+            '      }\n',
+            '      handleTerminalFocus(focused) {\n'
+            '        this.setActive(this.focused, focused);\n'
+            '        this.terminalFocused = focused;\n'
+            '        for (const host of this.hosts())\n'
+            '          host.setTerminalFocus(focused);\n'
+            '      }\n',
+        ),
+        (
+            '      applyFrameRate() {\n'
+            '        this.window.webContents.setFrameRate(this.visible || this.framePinned ? (0, frame_rate_1.frameRate)() : 4);\n'
+            '      }\n',
+            '      applyFrameRate() {\n'
+            '        const shown = this.visible && this.terminalFocused !== false;\n'
+            '        this.window.webContents.setFrameRate(shown || this.framePinned ? (0, frame_rate_1.frameRate)() : 4);\n'
+            '      }\n'
+            '      setTerminalFocus(focused) {\n'
+            '        if (this.terminalFocused === focused || this.stopped)\n'
+            '          return;\n'
+            '        this.terminalFocused = focused;\n'
+            '        this.applyFrameRate();\n'
+            '        if (focused && this.visible)\n'
+            '          this.window.webContents.invalidate();\n'
+            '      }\n',
+        ),
+        (
+            '        host.setVisible(!initial.hidden);\n'
+            '        if (!initial.hidden && (initial.autoFocus ?? registry2.views.size === 1))\n',
+            '        host.setTerminalFocus(registry2.terminalFocused);\n'
+            '        host.setVisible(!initial.hidden);\n'
+            '        if (!initial.hidden && (initial.autoFocus ?? registry2.views.size === 1))\n',
+        ),
         # Fill the Rune pane: the page spans the full width and height below
         # the toolbar, with no padding or border line around it. The agent
         # glow still marks agent-controlled tabs.

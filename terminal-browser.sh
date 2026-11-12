@@ -56,6 +56,10 @@ export TERMINAL_BROWSER_DIST_ROOT="$ROOT"
 # Upstream ships agent-browser under agent-browser/bin/, but the package moves
 # it to bin/ so Rune puts it on PATH.
 export TERMINAL_BROWSER_AGENT="${TERMINAL_BROWSER_AGENT:-$ROOT/bin/agent-browser}"
+# pixel otherwise paints at the fastest attached display's rate, and every
+# frame is a pane-sized raster written through a file and read back by Rune:
+# at 120 Hz that is on the order of a gigabyte a second per visible tab.
+export PIXEL_FPS="${PIXEL_FPS:-60}"
 export ELECTRON_RUN_AS_NODE=1
 if [ -d "$ROOT/electron/terminal-browser.app" ]; then
 	export NATIVE_SCROLL_HELPER="${NATIVE_SCROLL_HELPER:-$ROOT/bin/native-scroll-helper}"

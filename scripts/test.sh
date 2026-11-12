@@ -9,9 +9,11 @@
 #      Rune releases copy every executable onto PATH), and the launcher is
 #      the last one, so it owns the terminal-browser name on PATH there.
 #   3. Patched JS disables setup, keeps writable output under Rune data, and
-#      gives the browser viewport square corners and no padding or border.
+#      gives the browser viewport square corners and no padding or border,
+#      and throttles pages while the terminal is not focused.
 #   4. The launcher uses only the supplied absolute Rune data directory, except
-#      for sockets, whose paths must fit the platform's limit.
+#      for sockets, whose paths must fit the platform's limit, and caps the
+#      frame rate unless the caller chose one.
 #   5. On darwin hosts, the macOS app's signature still verifies.
 set -euo pipefail
 
@@ -119,6 +121,17 @@ assert 'export TERMINAL_BROWSER_AGENT="${TERMINAL_BROWSER_AGENT:-$ROOT/bin/agent
 assert 'var OUTPUT_ROOT = import_node_path9.default.join(DATA_DIR, "recordings");' in browser
 assert 'var OUTPUT_ROOT = "/tmp/recordings";' not in browser
 
+# An unfocused terminal throttles every page the way a hidden tab is, through
+# the host's frame rate alone, so focus bookkeeping is untouched.
+assert browser.count('      handleTerminalFocus(focused) {\n        this.setActive(this.focused, focused);\n        this.terminalFocused = focused;\n        for (const host of this.hosts())\n          host.setTerminalFocus(focused);\n      }\n') == 1
+assert browser.count('        const shown = this.visible && this.terminalFocused !== false;\n        this.window.webContents.setFrameRate(shown || this.framePinned ? (0, frame_rate_1.frameRate)() : 4);\n') == 1
+assert browser.count('      setTerminalFocus(focused) {\n') == 1
+# A page opened while the terminal is unfocused starts throttled.
+assert browser.count('        host.setTerminalFocus(registry2.terminalFocused);\n        host.setVisible(!initial.hidden);\n') == 1
+assert browser.count('      focused = null;\n      terminalFocused = true;\n') == 1
+assert 'registry2?.handleTerminalFocus(focused);' in browser, "pixel no longer routes terminal focus to the registry"
+assert 'this.window.webContents.setFrameRate(this.visible || this.framePinned' not in browser
+
 # The page fills the pane below the toolbar with no surrounding border.
 assert '  const pad = 0;\n  const padLeft = 0;\n  const padBottom = 0;\n' in browser
 assert 'Math.round(info.basePx * 0.45)' not in browser
@@ -150,7 +163,7 @@ printf '%s\n' "$XDG_DATA_HOME" "$XDG_STATE_HOME" "$XDG_CACHE_HOME" \
     "$XDG_CONFIG_HOME" "$XDG_RUNTIME_DIR" "$TMPDIR" \
     "$TERMINAL_BROWSER_INTEROP_DIR" "$TERMINAL_BROWSER_APPDATA" \
     "$TERMINAL_BROWSER_CONFIG_DIR" "$TERMINAL_BROWSER_DIST_ROOT" \
-    "$TERMINAL_BROWSER_AGENT" "$1" "$2"
+    "$TERMINAL_BROWSER_AGENT" "$PIXEL_FPS" "$1" "$2"
 SH
 chmod +x "$tmp/rune/lib/browser/electron/pixel"
 if (cd "$tmp/home" && env -u RUNE_DATADIR HOME="$tmp/home" "$launcher" --help) >"$tmp/unset.out" 2>&1; then
@@ -168,12 +181,19 @@ printf '%s\n' \
     "$tmp/rune/terminal-browser/interop" "$tmp/rune/terminal-browser/appdata" \
     "$tmp/rune/terminal-browser/config/terminal-browser" \
     "$tmp/rune/lib/browser" "$tmp/rune/lib/browser/bin/agent-browser" \
-    "$tmp/rune/lib/browser/cli/dist/main.js" '--help' >"$tmp/expected.out"
+    60 "$tmp/rune/lib/browser/cli/dist/main.js" '--help' >"$tmp/expected.out"
 diff -u "$tmp/expected.out" "$tmp/actual.out"
 if [ -n "$(ls -A "$tmp/home")" ] || [ -e "$tmp/home/relative" ]; then
     echo 'error: launcher wrote outside RUNE_DATADIR' >&2; exit 1
 fi
 echo "ok: launcher data directory isolation"
+
+# A caller's own frame rate wins over the launcher's cap.
+fps="$(HOME="$tmp/home" RUNE_DATADIR="$tmp/rune" PIXEL_FPS=24 "$launcher" --help | sed -n 12p)"
+if [ "$fps" != 24 ]; then
+    echo "error: PIXEL_FPS=24 was not passed through, got '$fps'" >&2; exit 1
+fi
+echo "ok: launcher frame rate cap"
 
 # terminal-browser binds its longest socket at
 # <XDG_RUNTIME_DIR>/terminal-browser-<hash>/agent-browser/terminal-browser-<pid>-<seq>.sock;
