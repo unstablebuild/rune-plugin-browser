@@ -20,6 +20,10 @@ Installing this package:
   interact with web pages in a private headless browser. It does this by bundling
   `agent-browser` and putting it on your `PATH`, which also powers
   `terminal-browser action`.
+- Opens a page's `alert`, `confirm` and `prompt` dialogs as Rune prompts, named after
+  the page's site. From a page's second dialog on, the prompt offers to block the
+  page's dialogs until it navigates. This installs the `runectl` package, which
+  opens the prompts, as a requirement.
 
 This package does not install upstream's agent skills, run upstream's setup, or alter agent
 directories, editor settings, or system AppArmor profiles. `terminal-browser setup` is

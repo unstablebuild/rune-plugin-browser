@@ -1,3 +1,6 @@
+# runectl opens a page's alert, confirm and prompt as Rune prompts.
+requirements:
+  - runectl
 command:
   aliases:
     browser:

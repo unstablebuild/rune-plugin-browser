@@ -10,7 +10,8 @@
 #      the last one, so it owns the terminal-browser name on PATH there.
 #   3. Patched JS disables setup, keeps writable output under Rune data, and
 #      gives the browser viewport square corners and no padding or border,
-#      and throttles pages while the terminal is not focused.
+#      throttles pages while the terminal is not focused, and opens page
+#      dialogs as Rune prompts.
 #   4. The launcher uses only the supplied absolute Rune data directory, except
 #      for sockets, whose paths must fit the platform's limit, and caps the
 #      frame rate unless the caller chose one.
@@ -131,6 +132,16 @@ assert browser.count('        host.setTerminalFocus(registry2.terminalFocused);\
 assert browser.count('      focused = null;\n      terminalFocused = true;\n') == 1
 assert 'registry2?.handleTerminalFocus(focused);' in browser, "pixel no longer routes terminal focus to the registry"
 assert 'this.window.webContents.setFrameRate(this.visible || this.framePinned' not in browser
+
+# Page dialogs: every tab frame gets the main-world overrides, sessions
+# register with the bridge for their lifetime, and native dialogs stay off.
+assert browser.count('}\n${DIALOG_PRELOAD}`\n') == 1
+assert browser.count('  async start() {\n    installDialogBridge(this);\n') == 1
+assert browser.count('    this.shuttingDown = true;\n    dialogSessions.delete(this);\n') == 1
+assert browser.count('function answerDialog(') == 1
+assert 'preload: this.browserPreload' in browser, "tabs no longer load the react-grab preload"
+assert 'nodeIntegrationInSubFrames: true' in browser, "pixel no longer runs preloads in subframes"
+assert 'disableDialogs: true' in browser
 
 # The page fills the pane below the toolbar with no surrounding border.
 assert '  const pad = 0;\n  const padLeft = 0;\n  const padBottom = 0;\n' in browser

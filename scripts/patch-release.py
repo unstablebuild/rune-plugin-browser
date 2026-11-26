@@ -52,11 +52,251 @@ patch(
         ),
     ],
 )
+
+# A page's alert, confirm and prompt open as Rune prompts. Electron has no
+# main-process hook for them, and dialogs stay disabled on the page windows,
+# so the tab preload replaces the three functions in the page's main world
+# with ones that block on a synchronous IPC, as a native dialog does. The main
+# process asks through `runectl wm prompt` with the environment of the
+# terminal that opened the session, so the prompt opens in that workspace. The
+# runectl is the one the package's requirement installs in Rune's data
+# directory. Stopping runectl closes the prompt, which happens when the page
+# goes away or navigates. Prompts in a workspace open one at a time, since Rune
+# keeps one prompt per message. Page text is escaped, so it can't render as
+# markdown (links, images), and is introduced by the page's host. From a
+# page's second dialog on, "Block dialogs" silences it until it navigates.
+# Anything that goes wrong, such as a Rune that can't serve prompt fields,
+# answers like a disabled dialog: alert returns, confirm is false, prompt is
+# null. Tabs an agent is driving keep those answers, since an agent can't
+# answer a Rune prompt.
+DIALOG_BRIDGE = r'''
+var tbDialogElectron = require("electron");
+var tbDialogChildProcess = require("node:child_process");
+var tbDialogPath = require("node:path");
+var DIALOG_CHANNEL = "terminal-browser:dialog";
+var DIALOG_TEXT_LIMIT = 2e3;
+var DIALOG_BLOCK = "Block dialogs";
+var dialogSessions = /* @__PURE__ */ new Set();
+var dialogPages = /* @__PURE__ */ new Map();
+var dialogQueues = /* @__PURE__ */ new Map();
+var dialogChildren = /* @__PURE__ */ new Set();
+var dialogBridgeInstalled = false;
+function dialogMainWorld(ask) {
+  const { setTimeout: later, clearTimeout: cancelLater } = window;
+  let unloading = false;
+  let beforeUnload = null;
+  window.addEventListener("beforeunload", () => {
+    cancelLater(beforeUnload);
+    beforeUnload = later(() => {
+      beforeUnload = null;
+    });
+  }, true);
+  window.addEventListener("pagehide", () => {
+    unloading = true;
+  }, true);
+  window.addEventListener("pageshow", () => {
+    unloading = false;
+  }, true);
+  const silenced = () => unloading || beforeUnload !== null;
+  const text = (value) => value === void 0 ? "" : String(value);
+  const dialogs = {
+    alert() {
+      const message = arguments.length ? String(arguments[0]) : "";
+      if (!silenced()) ask({ type: "alert", message });
+    },
+    confirm() {
+      const message = text(arguments[0]);
+      return !silenced() && ask({ type: "confirm", message }) === true;
+    },
+    prompt() {
+      const message = text(arguments[0]);
+      const value = text(arguments[1]);
+      if (silenced()) return null;
+      const answer = ask({ type: "prompt", message, value });
+      return typeof answer === "string" ? answer : null;
+    }
+  };
+  for (const name of Object.keys(dialogs)) {
+    Object.defineProperty(window, name, { value: dialogs[name], writable: true, enumerable: true, configurable: true });
+  }
+}
+var DIALOG_PRELOAD = `{
+  const { contextBridge, ipcRenderer } = require("electron");
+  contextBridge.executeInMainWorld({
+    func: ${dialogMainWorld.toString()},
+    args: [(request) => ipcRenderer.sendSync(${JSON.stringify(DIALOG_CHANNEL)}, request)]
+  });
+}
+`;
+function installDialogBridge(session) {
+  dialogSessions.add(session);
+  if (dialogBridgeInstalled) return;
+  dialogBridgeInstalled = true;
+  tbDialogElectron.ipcMain.on(DIALOG_CHANNEL, (event, request) => {
+    const fallback = request?.type === "confirm" ? false : null;
+    answerDialog(event, request, fallback).catch(() => fallback).then((value) => {
+      try {
+        event.returnValue = value;
+      } catch {
+      }
+    });
+  });
+  process.once("exit", () => {
+    for (const child of dialogChildren) child.kill();
+  });
+}
+function dialogOwner(contents) {
+  for (const session of dialogSessions) {
+    const tab = session.tabs.findByContents(contents.id);
+    if (tab) return { session, tab };
+  }
+  return null;
+}
+function dialogPage(contents) {
+  let page = dialogPages.get(contents.id);
+  if (page) return page;
+  page = { shown: 0, blocked: false };
+  dialogPages.set(contents.id, page);
+  contents.on("did-navigate", () => {
+    page.shown = 0;
+    page.blocked = false;
+  });
+  contents.once("destroyed", () => dialogPages.delete(contents.id));
+  return page;
+}
+async function answerDialog(event, request, fallback) {
+  const type = request?.type;
+  if (type !== "alert" && type !== "confirm" && type !== "prompt") return fallback;
+  const contents = event.sender;
+  const frame = event.senderFrame;
+  const owner = dialogOwner(contents);
+  if (!frame || !owner || owner.tab.agentControlAt != null) return fallback;
+  const env = owner.session.ctx.env;
+  const page = dialogPage(contents);
+  if (!env?.RUNE_SOCKET || !env.RUNE_DATADIR || page.blocked) return fallback;
+  const message = dialogMessage(frame, typeof request.message === "string" ? request.message : "");
+  const value = typeof request.value === "string" ? request.value.replace(/[\r\n]+/g, "") : "";
+  return enqueueDialog(env.RUNE_SOCKET, async () => {
+    if (contents.isDestroyed() || page.blocked) return fallback;
+    const options = type === "alert" ? ["OK"] : ["OK", "Cancel"];
+    if (page.shown++ > 0) options.push(DIALOG_BLOCK);
+    const args = ["wm", "prompt", "--format=json", "--max-width=60"];
+    if (type === "prompt") args.push(`--field=Answer=${value}`);
+    args.push("--", message, ...options);
+    const answer = await runDialog(contents, env, args);
+    if (answer?.Option === DIALOG_BLOCK) page.blocked = true;
+    if (answer?.Option !== "OK") return fallback;
+    if (type === "confirm") return true;
+    if (type === "prompt") return typeof answer.Answers?.[0] === "string" ? answer.Answers[0] : fallback;
+    return null;
+  });
+}
+function dialogMessage(frame, text) {
+  let host = "";
+  try {
+    host = new URL(frame.origin).host;
+  } catch {
+  }
+  const site = host ? `**${markdownEscape(host)}**` : "";
+  const source = frame.parent ? site ? `An embedded page at ${site}` : "An embedded page on this page" : site || "This page";
+  const body = text.length > DIALOG_TEXT_LIMIT ? `${text.slice(0, DIALOG_TEXT_LIMIT)}\u2026` : text;
+  const paragraphs = body.split(/\r\n?|\n/).map((line) => markdownEscape(line.replace(/[\u0000-\u0008\u000b-\u001f\u007f]/g, "")).replace(/^[ \t]+/, (indent) => "\u00a0".repeat(indent.length))).filter((line) => line.trim());
+  return [`${source} says`, ...paragraphs].join("\n\n");
+}
+function markdownEscape(text) {
+  return text.replace(/[!-\/:-@\[-`{-~]/g, "\\$&");
+}
+function enqueueDialog(key, run) {
+  const turn = (dialogQueues.get(key) ?? Promise.resolve()).then(run);
+  const done = turn.catch(() => {
+  });
+  dialogQueues.set(key, done);
+  done.then(() => {
+    if (dialogQueues.get(key) === done) dialogQueues.delete(key);
+  });
+  return turn;
+}
+function runDialog(contents, env, args) {
+  return new Promise((resolve) => {
+    let child;
+    try {
+      const runectl = tbDialogPath.join(env.RUNE_DATADIR, "bin", "runectl");
+      child = tbDialogChildProcess.spawn(runectl, args, { env, stdio: ["ignore", "pipe", "ignore"] });
+    } catch {
+      resolve(null);
+      return;
+    }
+    dialogChildren.add(child);
+    let output = "";
+    const cancel = () => child.kill();
+    const onNavigation = (details) => {
+      if (details.isMainFrame && !details.isSameDocument) cancel();
+    };
+    contents.on("destroyed", cancel);
+    contents.on("render-process-gone", cancel);
+    contents.on("did-start-navigation", onNavigation);
+    const finish = () => {
+      if (!dialogChildren.delete(child)) return;
+      contents.removeListener("destroyed", cancel);
+      contents.removeListener("render-process-gone", cancel);
+      contents.removeListener("did-start-navigation", onNavigation);
+      resolve(dialogAnswer(output));
+    };
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      output += chunk;
+    });
+    child.once("error", finish);
+    child.once("close", finish);
+  });
+}
+function dialogAnswer(output) {
+  try {
+    const answer = JSON.parse(output.trim().split("\n").pop());
+    return answer?.success === true ? answer : null;
+  } catch {
+    return null;
+  }
+}
+'''
+
 patch(
     root / "browser/dist/main.js",
     [
         ('var OUTPUT_ROOT = "/tmp/recordings";',
          'var OUTPUT_ROOT = import_node_path9.default.join(DATA_DIR, "recordings");'),
+        # Page dialogs, see DIALOG_BRIDGE. The tab preload runs in every frame
+        # (pixel sets nodeIntegrationInSubFrames); its react-grab half stays
+        # in the main frame.
+        (
+            '// browser/src/session/session.tsx\n'
+            'var import_jsx_runtime10 = __toESM(require_jsx_runtime());\n',
+            '// browser/src/session/session.tsx\n'
+            'var import_jsx_runtime10 = __toESM(require_jsx_runtime());\n'
+            + DIALOG_BRIDGE,
+        ),
+        (
+            '  void webFrame.executeJavaScript(${JSON.stringify(early)});${copyOnSelectInjection}\n'
+            '}\n'
+            '`\n',
+            '  void webFrame.executeJavaScript(${JSON.stringify(early)});${copyOnSelectInjection}\n'
+            '}\n'
+            '${DIALOG_PRELOAD}`\n',
+        ),
+        (
+            '  async start() {\n'
+            '    if (process.platform === "darwin") import_electron3.app.dock?.hide();\n',
+            '  async start() {\n'
+            '    installDialogBridge(this);\n'
+            '    if (process.platform === "darwin") import_electron3.app.dock?.hide();\n',
+        ),
+        (
+            '    if (this.shuttingDown) return;\n'
+            '    this.shuttingDown = true;\n',
+            '    if (this.shuttingDown) return;\n'
+            '    this.shuttingDown = true;\n'
+            '    dialogSessions.delete(this);\n',
+        ),
         # Throttle the page like a hidden tab while the terminal is not
         # focused. pixel only throttles tabs its own tab strip hides, and the
         # engine never reports the "visible" event that would tell it about
