@@ -125,8 +125,11 @@ assert 'var OUTPUT_ROOT = "/tmp/recordings";' not in browser
 # An unfocused terminal throttles every page the way a hidden tab is, through
 # the host's frame rate alone, so focus bookkeeping is untouched.
 assert browser.count('      handleTerminalFocus(focused) {\n        this.setActive(this.focused, focused);\n        this.terminalFocused = focused;\n        for (const host of this.hosts())\n          host.setTerminalFocus(focused);\n      }\n') == 1
-assert browser.count('        const shown = this.visible && this.terminalFocused !== false;\n        this.window.webContents.setFrameRate(shown || this.framePinned ? (0, frame_rate_1.frameRate)() : 4);\n') == 1
+assert browser.count('        const shown = this.visible && (this.terminalFocused !== false || this.frameBoost !== null);\n        this.window.webContents.setFrameRate(shown || this.framePinned ? (0, frame_rate_1.frameRate)() : 4);\n') == 1
 assert browser.count('      setTerminalFocus(focused) {\n') == 1
+# Scrolling an unfocused pane lifts the throttle while the wheel is active.
+assert browser.count('      frameBoost = null;\n      boostFrameRate() {\n') == 1
+assert browser.count('        this.boostFrameRate();\n        this.input.wheel(event);\n') == 1
 # A page opened while the terminal is unfocused starts throttled.
 assert browser.count('        host.setTerminalFocus(registry2.terminalFocused);\n        host.setVisible(!initial.hidden);\n') == 1
 assert browser.count('      focused = null;\n      terminalFocused = true;\n') == 1

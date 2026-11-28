@@ -309,6 +309,9 @@ patch(
         # registry remembers the last report for the pages opened while the
         # terminal is unfocused, such as those an agent opens in a tab the
         # user is not looking at.
+        # Rune still forwards the wheel to an unfocused pane, so scrolling one
+        # lifts the throttle until a second after the last wheel event, long
+        # enough to cover trackpad momentum and Chromium's smooth scrolling.
         (
             '      views = /* @__PURE__ */ new Set();\n'
             '      focused = null;\n',
@@ -332,8 +335,22 @@ patch(
             '        this.window.webContents.setFrameRate(this.visible || this.framePinned ? (0, frame_rate_1.frameRate)() : 4);\n'
             '      }\n',
             '      applyFrameRate() {\n'
-            '        const shown = this.visible && this.terminalFocused !== false;\n'
+            '        const shown = this.visible && (this.terminalFocused !== false || this.frameBoost !== null);\n'
             '        this.window.webContents.setFrameRate(shown || this.framePinned ? (0, frame_rate_1.frameRate)() : 4);\n'
+            '      }\n'
+            '      frameBoost = null;\n'
+            '      boostFrameRate() {\n'
+            '        if (this.terminalFocused !== false)\n'
+            '          return;\n'
+            '        const boosted = this.frameBoost !== null;\n'
+            '        clearTimeout(this.frameBoost);\n'
+            '        this.frameBoost = setTimeout(() => {\n'
+            '          this.frameBoost = null;\n'
+            '          if (!this.stopped)\n'
+            '            this.applyFrameRate();\n'
+            '        }, 1e3);\n'
+            '        if (!boosted)\n'
+            '          this.applyFrameRate();\n'
             '      }\n'
             '      setTerminalFocus(focused) {\n'
             '        if (this.terminalFocused === focused || this.stopped)\n'
@@ -342,6 +359,19 @@ patch(
             '        this.applyFrameRate();\n'
             '        if (focused && this.visible)\n'
             '          this.window.webContents.invalidate();\n'
+            '      }\n',
+        ),
+        (
+            '      wheel(event) {\n'
+            '        if (this.stopped)\n'
+            '          return;\n'
+            '        this.input.wheel(event);\n'
+            '      }\n',
+            '      wheel(event) {\n'
+            '        if (this.stopped)\n'
+            '          return;\n'
+            '        this.boostFrameRate();\n'
+            '        this.input.wheel(event);\n'
             '      }\n',
         ),
         (
