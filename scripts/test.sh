@@ -11,7 +11,8 @@
 #   3. Patched JS disables setup, keeps writable output under Rune data, and
 #      gives the browser viewport square corners and no padding or border,
 #      throttles pages while the terminal is not focused, and opens page
-#      dialogs as Rune prompts.
+#      dialogs and app links as Rune prompts, and reports local network access
+#      as granted.
 #   4. The launcher uses only the supplied absolute Rune data directory, except
 #      for sockets, whose paths must fit the platform's limit, and caps the
 #      frame rate unless the caller chose one.
@@ -145,6 +146,14 @@ assert browser.count('function answerDialog(') == 1
 assert 'preload: this.browserPreload' in browser, "tabs no longer load the react-grab preload"
 assert 'nodeIntegrationInSubFrames: true' in browser, "pixel no longer runs preloads in subframes"
 assert 'disableDialogs: true' in browser
+
+# App links ask through the same bridge; other permission requests keep
+# pixel's answers. Local network access is reported as granted, as Electron
+# doesn't enforce it.
+assert browser.count('      target.setPermissionRequestHandler((contents, permission, callback, details) => {\n        if (permission === "openExternal")\n          return askOpenExternal(contents, details, callback);\n        callback(granted(contents, permission));\n') == 1
+assert browser.count('      target.setPermissionCheckHandler((contents, permission) => granted(contents, permission));\n') == 1
+assert browser.count('function answerOpenExternal(') == 1
+assert browser.count('      "midi",\n      "local-network-access",\n      "local-network",\n      "loopback-network"\n    ]);\n') == 1
 
 # The page fills the pane below the toolbar with no surrounding border.
 assert '  const pad = 0;\n  const padLeft = 0;\n  const padBottom = 0;\n' in browser

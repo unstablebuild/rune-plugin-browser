@@ -24,6 +24,11 @@ Installing this package:
   the page's site. From a page's second dialog on, the prompt offers to block the
   page's dialogs until it navigates. This installs the `runectl` package, which
   opens the prompts, as a requirement.
+- Asks with a Rune prompt before a page opens another app through a link, such as
+  `mailto:` or an authenticator app's sign-in link.
+- Reports local network access as allowed to pages that ask, which it is: the
+  browser doesn't block pages from reaching `localhost` or your LAN. Sign-ins that
+  talk to an app on your machine otherwise refuse to start.
 
 This package does not install upstream's agent skills, run upstream's setup, or alter agent
 directories, editor settings, or system AppArmor profiles. `terminal-browser setup` is

@@ -69,6 +69,11 @@ patch(
 # answers like a disabled dialog: alert returns, confirm is false, prompt is
 # null. Tabs an agent is driving keep those answers, since an agent can't
 # answer a Rune prompt.
+# Links that open another app (custom schemes such as mailto: or an app's own
+# scheme) reach the session's permission request handler as openExternal,
+# which pixel denies; they ask the same way, with the app's name, and open it
+# only on "Open". While one is asked, the page's other app links are denied,
+# and from its second on, "Block app links" denies them until it navigates.
 DIALOG_BRIDGE = r'''
 var tbDialogElectron = require("electron");
 var tbDialogChildProcess = require("node:child_process");
@@ -76,6 +81,7 @@ var tbDialogPath = require("node:path");
 var DIALOG_CHANNEL = "terminal-browser:dialog";
 var DIALOG_TEXT_LIMIT = 2e3;
 var DIALOG_BLOCK = "Block dialogs";
+var OPEN_EXTERNAL_BLOCK = "Block app links";
 var dialogSessions = /* @__PURE__ */ new Set();
 var dialogPages = /* @__PURE__ */ new Map();
 var dialogQueues = /* @__PURE__ */ new Map();
@@ -155,11 +161,13 @@ function dialogOwner(contents) {
 function dialogPage(contents) {
   let page = dialogPages.get(contents.id);
   if (page) return page;
-  page = { shown: 0, blocked: false };
+  page = { shown: 0, blocked: false, appShown: 0, appBlocked: false, appAsking: false };
   dialogPages.set(contents.id, page);
   contents.on("did-navigate", () => {
     page.shown = 0;
     page.blocked = false;
+    page.appShown = 0;
+    page.appBlocked = false;
   });
   contents.once("destroyed", () => dialogPages.delete(contents.id));
   return page;
@@ -205,6 +213,49 @@ function dialogMessage(frame, text) {
 }
 function markdownEscape(text) {
   return text.replace(/[!-\/:-@\[-`{-~]/g, "\\$&");
+}
+function askOpenExternal(contents, details, callback) {
+  answerOpenExternal(contents, details ?? {}).catch(() => false).then((open) => callback(open === true));
+}
+async function answerOpenExternal(contents, details) {
+  const owner = contents ? dialogOwner(contents) : null;
+  if (!owner || owner.tab.agentControlAt != null) return false;
+  const env = owner.session.ctx.env;
+  if (!env?.RUNE_SOCKET || !env.RUNE_DATADIR) return false;
+  const url = typeof details.externalURL === "string" ? details.externalURL : "";
+  const scheme = /^([a-z][a-z0-9+.-]*):/i.exec(url)?.[1];
+  if (!scheme) return false;
+  const page = dialogPage(contents);
+  if (page.appBlocked || page.appAsking) return false;
+  page.appAsking = true;
+  try {
+    return await enqueueDialog(env.RUNE_SOCKET, async () => {
+      if (contents.isDestroyed() || page.appBlocked) return false;
+      const options = ["Open", "Cancel"];
+      if (page.appShown++ > 0) options.push(OPEN_EXTERNAL_BLOCK);
+      const message = openExternalMessage(details.requestingUrl, url, scheme);
+      const answer = await runDialog(contents, env, ["wm", "prompt", "--format=json", "--max-width=60", "--", message, ...options]);
+      if (answer?.Option === OPEN_EXTERNAL_BLOCK) page.appBlocked = true;
+      return answer?.Option === "Open";
+    });
+  } finally {
+    page.appAsking = false;
+  }
+}
+function openExternalMessage(requestingUrl, url, scheme) {
+  let host = "";
+  try {
+    host = new URL(requestingUrl).host;
+  } catch {
+  }
+  let app = "";
+  try {
+    app = tbDialogElectron.app.getApplicationNameForProtocol(url);
+  } catch {
+  }
+  const site = host ? `**${markdownEscape(host)}**` : "This page";
+  const target = app ? `**${markdownEscape(app)}**` : `a **${markdownEscape(scheme)}:** link`;
+  return `${site} wants to open ${target}`;
 }
 function enqueueDialog(key, run) {
   const turn = (dialogQueues.get(key) ?? Promise.resolve()).then(run);
@@ -296,6 +347,36 @@ patch(
             '    if (this.shuttingDown) return;\n'
             '    this.shuttingDown = true;\n'
             '    dialogSessions.delete(this);\n',
+        ),
+        # App links, see DIALOG_BRIDGE.
+        (
+            '      target.setPermissionRequestHandler((contents, permission, callback) => {\n'
+            '        callback(granted(contents, permission));\n'
+            '      });\n',
+            '      target.setPermissionRequestHandler((contents, permission, callback, details) => {\n'
+            '        if (permission === "openExternal")\n'
+            '          return askOpenExternal(contents, details, callback);\n'
+            '        callback(granted(contents, permission));\n'
+            '      });\n',
+        ),
+        # Report local network access as granted, which it is: Electron turns
+        # off Chromium's Local Network Access checks, so pages already reach
+        # localhost and the LAN. pixel's check handler denies everything off
+        # its list, so navigator.permissions.query answered "denied", and
+        # sites such as Okta FastPass refuse to talk to their local app. A
+        # check handler answers only yes or no, and Chromium consults nothing
+        # else, so this can't ask. Re-check on bumps: if Electron enables the
+        # checks, this grants them to every page.
+        (
+            '      "clipboard-sanitized-write",\n'
+            '      "midi"\n'
+            '    ]);\n',
+            '      "clipboard-sanitized-write",\n'
+            '      "midi",\n'
+            '      "local-network-access",\n'
+            '      "local-network",\n'
+            '      "loopback-network"\n'
+            '    ]);\n',
         ),
         # Throttle the page like a hidden tab while the terminal is not
         # focused. pixel only throttles tabs its own tab strip hides, and the
